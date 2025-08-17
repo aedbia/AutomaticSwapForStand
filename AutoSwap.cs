@@ -23,11 +23,23 @@ namespace AutomaticSwap
         }
         public override void DoSettingsWindowContents(Rect inRect)
         {
+            Rect rect = inRect.TopPart(0.9f);
+            Rect rect1 = inRect.BottomPart(0.1f);
+            DoSettingsJobContents(rect);
+            Listing_Standard ls = new Listing_Standard();
+            ls.Begin(rect1);
+            string buffer = AutoSwapSettings.duration.ToString();
+            ls.Label("SwapTime".Translate());
+            ls.IntEntry(ref AutoSwapSettings.duration,ref buffer);
+            ls.End();
+        }
+        public void DoSettingsJobContents(Rect inRect)
+        {
             if (refliter)
             {
                 jobDefs = DefDatabase<JobDef>.AllDefs.ToList();
                 jobDefs.Remove(JobDefOf.Wait_MaintainPosture);
-                jobDefs.RemoveAll(a=>!qsWidget.filter.Matches(a.reportString));
+                jobDefs.RemoveAll(a => !qsWidget.filter.Matches(a.reportString));
                 refliter = false;
             }
             Rect rect0 = new Rect(inRect.x, inRect.y, inRect.width, 30f);
@@ -80,9 +92,11 @@ namespace AutomaticSwap
     public class AutoSwapSettings : ModSettings
     {
         public static List<string> eliminateJobs = new List<string>();
+        public static int duration = 60;
+
         public override void ExposeData()
         {
-            base.ExposeData();
+            Scribe_Values.Look(ref duration, "duration", 60);
             Scribe_Collections.Look(ref eliminateJobs, "eliminateJobs", LookMode.Value);
             if (eliminateJobs == null)
             {
@@ -92,7 +106,7 @@ namespace AutomaticSwap
     }
     public class AutoSwapComp : ThingComp
     {
-        public bool work = true;
+        public bool work = false;
         public static List<AutoSwapComp> comps = new List<AutoSwapComp>();
         private CompAssignableToPawn_AutoSwap assignComp;
         private Building_OutfitStand __outfitStand;
@@ -239,7 +253,7 @@ namespace AutomaticSwap
 
         public override void PostExposeData()
         {
-            Scribe_Values.Look(ref work, "work", true);
+            Scribe_Values.Look(ref work, "work", false);
             Scribe_Values.Look(ref workGetOutArea, "workGetOutArea", true);
             Scribe_Values.Look(ref workGetIntoArea, "workGetIntoArea", true);
             Scribe_Values.Look(ref boundAreaID, "boundAreaID", -1);
@@ -538,7 +552,7 @@ namespace AutomaticSwap
         {
             __state = false;
             var list = AutoSwapSettings.eliminateJobs;
-            if (finalizerJob != null || job.def == JobDefOf.UseOutfitStand || job.def == JobDefOf.Wait_MaintainPosture 
+            if (finalizerJob != null || job.def == JobDefOf.UseOutfitStand || job.def == JobDefOf.Wait_MaintainPosture
                 || (!list.NullOrEmpty() && list.Contains(job.def.defName)))
             {
                 return;
@@ -565,7 +579,7 @@ namespace AutomaticSwap
             }
         }
 
-        public static void PostfixNotify_Starting(JobDriver_UseOutfitStand __instance, ref HashSet<Apparel> ___wornApparelToTransferToStand)
+        public static void PostfixNotify_Starting(JobDriver_UseOutfitStand __instance, ref int ___duration, ref HashSet<Apparel> ___wornApparelToTransferToStand)
         {
             var driver = __instance;
             var toStand = ___wornApparelToTransferToStand;
@@ -574,7 +588,12 @@ namespace AutomaticSwap
             {
                 var comp = stand.GetComp<AutoSwapComp>();
                 var assign = stand.GetComp<CompAssignableToPawn_AutoSwap>();
-                if (comp == null || assign == null || !comp.work || !comp.startJob || comp.toStandApparelDefs.NullOrEmpty())
+                if (comp == null || assign == null || !comp.work || !comp.startJob)
+                {
+                    return;
+                }
+                ___duration = AutoSwapSettings.duration>= 0 ? AutoSwapSettings.duration : 0;
+                if (comp.toStandApparelDefs.NullOrEmpty())
                 {
                     return;
                 }
