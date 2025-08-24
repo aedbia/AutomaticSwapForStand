@@ -1,9 +1,11 @@
 ﻿using HarmonyLib;
 using RimWorld;
+using RimWorld.Planet;
 using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
+using System.Threading;
 using UnityEngine;
 using Verse;
 using Verse.AI;
@@ -30,7 +32,7 @@ namespace AutomaticSwap
             ls.Begin(rect1);
             string buffer = AutoSwapSettings.duration.ToString();
             ls.Label("SwapTime".Translate());
-            ls.IntEntry(ref AutoSwapSettings.duration,ref buffer);
+            ls.IntEntry(ref AutoSwapSettings.duration, ref buffer);
             ls.End();
         }
         public void DoSettingsJobContents(Rect inRect)
@@ -38,8 +40,7 @@ namespace AutomaticSwap
             if (refliter)
             {
                 jobDefs = DefDatabase<JobDef>.AllDefs.ToList();
-                jobDefs.Remove(JobDefOf.Wait_MaintainPosture);
-                jobDefs.RemoveAll(a => !qsWidget.filter.Matches(a.reportString));
+                jobDefs.RemoveAll(a => (!qsWidget.filter.Matches(a.defName) && !qsWidget.filter.Matches(a.reportString)) || a == JobDefOf.Wait_MaintainPosture || a == ASJobsDefOf.AutoSwapOutfitToStand);
                 refliter = false;
             }
             Rect rect0 = new Rect(inRect.x, inRect.y, inRect.width, 30f);
@@ -69,7 +70,12 @@ namespace AutomaticSwap
             {
                 JobDef jobDef = jobDefs[i];
                 bool has = AutoSwapSettings.eliminateJobs.Contains(jobDef.defName);
-                if (Widgets.RadioButtonLabeled(laRect, jobDefs[i].reportString, has))
+                if (i%2 == 0)
+                {
+                    Widgets.DrawBoxSolid(laRect,Widgets.MenuSectionBGFillColor);
+                }
+                Widgets.LabelFit(laRect.LeftPart(0.4f),jobDef.defName);
+                if (Widgets.RadioButtonLabeled(laRect.RightPart(0.6f), jobDef.reportString, has))
                 {
                     if (has)
                     {
@@ -110,14 +116,15 @@ namespace AutomaticSwap
         public static List<AutoSwapComp> comps = new List<AutoSwapComp>();
         private CompAssignableToPawn_AutoSwap assignComp;
         private Building_OutfitStand __outfitStand;
-        private Job job = null;
         internal int boundAreaID = -1;
         internal bool workGetIntoArea = true;
         internal bool workGetOutArea = true;
+        internal bool whenNoVacuum = false;
+        internal bool whenInDoor = false;
         internal bool isBoundOurside = true;
-        public List<string> boundApparelDefs = new List<string>();
-        internal bool startJob = false;
-        public List<string> toStandApparelDefs = new List<string>();
+        internal List<ThingDef> boundApparels = new List<ThingDef>();
+        internal bool toStand = false;
+        internal bool toPawn = false;
 
         public Area BoundArea
         {
@@ -133,10 +140,6 @@ namespace AutomaticSwap
                     if (boundAreaID != -1)
                     {
                         var area = areas.FirstOrDefault(x => x.ID == boundAreaID);
-                        if (area == null)
-                        {
-                            boundAreaID = -1;
-                        }
                         return area;
                     }
                     return null;
@@ -171,35 +174,57 @@ namespace AutomaticSwap
         }
         public bool TryGetJob(Pawn pawn, Job innerJob, out Job preJob, bool skipJobCheck = false)
         {
-
+            bool start = false;
+            bool ba = BoundArea != null;
+            Job job  = null;
             if (work && pawn != null && pawn.apparel != null && pawn.apparel.WornApparel != null
             && innerJob != null && OutfitStand != null && OutfitStand.HeldItems != null
-            && pawn.CanReach(OutfitStand, PathEndMode.Touch, Danger.None)
-            && BoundArea != null && !boundApparelDefs.NullOrEmpty())
+            && pawn.CanReach(OutfitStand, PathEndMode.InteractionCell, Danger.None)
+            && !boundApparels.NullOrEmpty() && (ba || whenInDoor || whenNoVacuum))
             {
-                bool start = false;
-                bool targetInArea = !innerJob.AnyTargetOutsideArea(BoundArea);
-                List<string> pawnApparel = pawn.apparel.WornApparel.Select(x => x.def.defName).ToList();
-                List<string> heldItem = OutfitStand.HeldItems.Where(x => x is Apparel).Select(x => x.def.defName).ToList();
-                List<string> boundApparel = new List<string>(boundApparelDefs);
-                bool notNull = pawnApparel != null;
-                if (workGetOutArea && !targetInArea && notNull)
+                Map map = pawn.MapHeld;
+                bool con = map != null;
+                if (con)
                 {
+                    bool targetInArea = (ba && !innerJob.AnyTargetOutsideArea(BoundArea)) ||
+                                        (whenInDoor && !AnyTargetOutside(innerJob, map));
+                    if (whenNoVacuum)
+                    {
+                        if (map.Biome.inVacuum)
+                        {
+                            targetInArea = !AnyTargetOutside(innerJob, map, true);
+                        }
+                        else
+                        {
+                            con = false;
+                        }
+                    }
+                    if (con)
+                    {
+                        List<Apparel> pawnApparel = pawn.apparel.WornApparel;
+                        List<Apparel> heldItem = OutfitStand.HeldItems
+                            .Where(x => x is Apparel)
+                            .Select(x => (x as Apparel)).ToList();
+                        List<ThingDef> boundApparel = boundApparels;
+                        bool notNull = pawnApparel != null;
+                        if (workGetOutArea && !targetInArea && notNull)
+                        {
+                            start = isBoundOurside ? OutsideGetJob(pawn, heldItem)
+                                : InsideGetJob(pawn, heldItem);
+                        }
+                        else if (workGetIntoArea && targetInArea && notNull)
+                        {
+                            start = isBoundOurside ? InsideGetJob(pawn, heldItem)
+                                : OutsideGetJob(pawn, heldItem);
+                        }
+                    }
 
-                    start = isBoundOurside ? OutsideGetJob(heldItem, pawnApparel, boundApparel) : InsideGetJob(heldItem, pawnApparel, boundApparel);
                 }
-                else if (workGetIntoArea && targetInArea && notNull)
-                {
-                    start = isBoundOurside ? InsideGetJob(heldItem, pawnApparel, boundApparel) : OutsideGetJob(heldItem, pawnApparel, boundApparel);
-                }
-                if (start)
-                {
-                    job = JobMaker.MakeJob(JobDefOf.UseOutfitStand, OutfitStand);
-                }
-                else
-                {
-                    job = null;
-                }
+
+            }
+            if (start)
+            {
+                job = JobMaker.MakeJob(ASJobsDefOf.AutoSwapOutfitToStand, OutfitStand);
             }
             else
             {
@@ -216,31 +241,125 @@ namespace AutomaticSwap
                 return true;
             }
         }
-        private bool OutsideGetJob(List<string> heldItem, List<string> pawnApparel, List<string> boundApparel)
+        public bool AnyTargetOutside(Job job0, Map map, bool checkVacuum = false)
         {
-            if (!heldItem.NullOrEmpty())
+            if (IsTargetOutsideOrInVacuum(job0.targetA, map, checkVacuum)
+                || IsTargetOutsideOrInVacuum(job0.targetB, map, checkVacuum)
+                || IsTargetOutsideOrInVacuum(job0.targetC, map, checkVacuum))
             {
-                bool noApparel = pawnApparel.Count == 0;
-                boundApparel.RemoveAll(a => !noApparel && pawnApparel.Contains(a));
-                if ((noApparel || !boundApparel.NullOrEmpty()) && heldItem.Intersect(boundApparel).Any())
+                return true;
+            }
+
+            if (job0.targetQueueA != null)
+            {
+                foreach (LocalTargetInfo item in job0.targetQueueA)
                 {
+                    if (IsTargetOutsideOrInVacuum(item, map, checkVacuum))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (job0.targetQueueB != null)
+            {
+                foreach (LocalTargetInfo item2 in job0.targetQueueB)
+                {
+                    if (IsTargetOutsideOrInVacuum(item2, map, checkVacuum))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private bool IsTargetOutsideOrInVacuum(LocalTargetInfo item, Map map, bool checkVacuum = false)
+        {
+            return item != null && item.Cell.InBounds(map) && (checkVacuum ? item.Cell.GetVacuum(map) > 0.5f : item.Cell.UsesOutdoorTemperature(map));
+        }
+
+        private bool OutsideGetJob(Pawn pawn, List<Apparel> heldItem)
+        {
+            if (!heldItem.NullOrEmpty() && !boundApparels.NullOrEmpty())
+            {
+                int count = 0;
+                var pawnApparel = pawn.apparel?.WornApparel;
+                if (pawnApparel == null)
+                {
+                    return false;
+                }
+                bool empty = pawnApparel.Count == 0;
+                foreach (var apparel in heldItem)
+                {
+                    if (boundApparels.Contains(apparel.def)
+                        && apparel.PawnCanWear(pawn)
+                        && ApparelUtility.HasPartsToWear(pawn, apparel.def)
+                        && (!CompBiocodable.IsBiocoded(apparel) || CompBiocodable.IsBiocodedFor(apparel, pawn)))
+                    {
+                        if (empty)
+                        {
+                            count++;
+                        }
+                        else
+                        {
+                            bool flag = true;
+                            foreach (var apparel2 in pawn.apparel.WornApparel)
+                            {
+                                if (apparel2.def == apparel.def)
+                                {
+                                    flag = false;
+                                    break;
+                                }
+                                if (!ApparelUtility.CanWearTogether(apparel2.def, apparel.def, pawn.RaceProps.body))
+                                {
+                                    if (pawn.apparel.IsLocked(apparel2))
+                                    {
+                                        flag = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (flag)
+                            {
+                                count++;
+                            }
+                        }
+                    }
+                }
+                if (count > 0)
+                {
+                    toPawn = true;
+                    toStand = false;
                     return true;
                 }
             }
             return false;
         }
 
-        private bool InsideGetJob(List<string> heldItem, List<string> pawnApparel, List<string> boundApparel)
+        private bool InsideGetJob(Pawn pawn, List<Apparel> heldItem)
         {
-            bool hasApparel = pawnApparel.Count > 0;
-            if (hasApparel)
+            var pawnApparel = pawn.apparel?.WornApparel;
+            if (pawnApparel == null)
+            {
+                return false;
+            }
+            if (pawnApparel.Count != 0 && !boundApparels.NullOrEmpty())
             {
                 bool empty = heldItem.Count == 0;
-                var boundApparel1 = boundApparel.Where(a => pawnApparel.Contains(a) && (empty || !heldItem.Contains(a)));
-
-                if (boundApparel1.Any())
+                int count = 0;
+                //Log.Warning("1");
+                foreach (var apparel in pawnApparel)
                 {
-                    toStandApparelDefs = boundApparel1.ToList();
+                    if (pawn.apparel.IsLocked(apparel) || !boundApparels.Contains(apparel.def) || (!empty && heldItem.Any(a => a.def == apparel.def)))
+                    {
+                        continue;
+                    }
+                    count++;
+                }
+                if (count > 0)
+                {
+                    toPawn = false;
+                    toStand = true;
                     return true;
                 }
             }
@@ -256,13 +375,17 @@ namespace AutomaticSwap
             Scribe_Values.Look(ref work, "work", false);
             Scribe_Values.Look(ref workGetOutArea, "workGetOutArea", true);
             Scribe_Values.Look(ref workGetIntoArea, "workGetIntoArea", true);
+            Scribe_Values.Look(ref isBoundOurside, "isBoundOurside", true);
+            Scribe_Values.Look(ref whenNoVacuum, "whenNoVacuum", false);
+            Scribe_Values.Look(ref whenInDoor, "whenInDoor", false);
             Scribe_Values.Look(ref boundAreaID, "boundAreaID", -1);
-            Scribe_Collections.Look(ref boundApparelDefs, "boundApparelDefs", LookMode.Value);
-            if (boundApparelDefs == null)
+            Scribe_Collections.Look(ref boundApparels, "boundApparels", LookMode.Def);
+            if (boundApparels == null)
             {
-                boundApparelDefs = new List<string>();
+                boundApparels = new List<ThingDef>();
             }
         }
+
         public override IEnumerable<Gizmo> CompGetGizmosExtra()
         {
             yield return new Command_Action()
@@ -271,14 +394,27 @@ namespace AutomaticSwap
                 icon = ContentFinder<Texture2D>.Get("UI/Commands/AutoSwapOutfits", true),
                 action = delegate
                 {
-                    //Log.Warning("Swap!");
-                    //work = true;
                     if (OutfitStand != null)
                     {
-                        var list = OutfitStand.HeldItems.Where(x => x is Apparel).Select(x => x as Apparel).ToList();
-                        Find.WindowStack.Add(new AutoSwapCompWindows(this, list));
+                        if (boundApparels == null)
+                        {
+                            boundApparels = new List<ThingDef>();
+                        }
+                        var pawns = OutfitStand.GetComp<CompAssignableToPawn_AutoSwap>().AssignedPawns;
+                        var pawn = pawns.Any() ? pawns.First() : null;
+                        if (pawn != null && pawn.apparel != null)
+                        {
+                            var list = OutfitStand.HeldItems.Where(x => (x is Apparel apparel) && apparel.PawnCanWear(pawn)
+                                && ApparelUtility.HasPartsToWear(pawn, apparel.def)
+                                && (!CompBiocodable.IsBiocoded(apparel) || CompBiocodable.IsBiocodedFor(apparel, pawn)))
+                            .Select(x => x as Apparel).ToList();
+                            if (!pawn.apparel.WornApparel.NullOrEmpty() && !boundApparels.NullOrEmpty())
+                            {
+                                list.AddRange(pawn.apparel.WornApparel.Where(a => boundApparels.Contains(a.def)));
+                            }
+                            Find.WindowStack.Add(new AutoSwapCompWindows(this, list, pawn));
+                        }
                     }
-
                 }
             };
         }
@@ -292,16 +428,20 @@ namespace AutomaticSwap
         private Vector2 scrollPosition1 = Vector2.zero;
         private readonly List<Apparel> apparels;
         private static GUIStyle GUIStyleMM;
+        string boundAreaName = "";
+        private readonly Pawn pawn;
         public override Vector2 InitialSize => new Vector2(400f, 800f);
-        public AutoSwapCompWindows(AutoSwapComp comp, List<Apparel> apparels)
+        public AutoSwapCompWindows(AutoSwapComp comp, List<Apparel> apparels, Pawn pawn)
         {
-            this.comp = comp;
+
             areas = Find.CurrentMap?.areaManager?.AllAreas;
             doCloseButton = true;
             closeOnClickedOutside = true;
             draggable = true;
             doCloseX = true;
+            this.comp = comp;
             this.apparels = apparels;
+            this.pawn = pawn;
             GUIStyleMM = new GUIStyle(Text.CurFontStyle)
             {
                 alignment = TextAnchor.MiddleCenter
@@ -316,9 +456,9 @@ namespace AutomaticSwap
             rect1.y += 35;
             Widgets.CheckboxLabeled(rect1, "workGetOutArea".Translate(), ref comp.workGetOutArea);
             rect1.y += 35;
-            //var str = comp.boundApparelDefs.NullOrEmpty() ? " " : string.Join(", ", comp.boundApparelDefs);
-            Widgets.DrawHighlightSelected(rect1);
-            GUI.Label(rect1, "Bound".Translate() + "Zone".Translate(), GUIStyleMM);
+            //var str = comp.boundApparels.NullOrEmpty() ? " " : string.Join(", ", comp.boundApparels);
+            Widgets.DrawBoxSolid(rect1, Widgets.MenuSectionBGFillColor);
+            GUI.Label(rect1, "Bound".Translate() + "Zone".Translate() + $"[{boundAreaName}]", GUIStyleMM);
             if (Mouse.IsOver(rect1))
             {
                 TooltipHandler.TipRegion(rect1, "BoundZoneDisc".Translate());
@@ -328,7 +468,7 @@ namespace AutomaticSwap
             DoWindowScrollArea(rect2);
             rect2.y += height + 5f;
             rect1.y = rect2.y;
-            Widgets.DrawHighlightSelected(rect1);
+            Widgets.DrawBoxSolid(rect1, Widgets.MenuSectionBGFillColor);
             GUI.Label(rect1, "Bound".Translate() + "Apparel".Translate(), GUIStyleMM);
             if (Mouse.IsOver(rect1))
             {
@@ -347,71 +487,53 @@ namespace AutomaticSwap
         public void DoWindowScrollApparel(Rect inRect)
         {
             bool a0 = apparels.NullOrEmpty();
-            bool b0 = comp.boundApparelDefs.NullOrEmpty();
-            if (a0 && b0)
-            {
-                return;
-            }
-            List<ThingDef> apparelDefs = new List<ThingDef>();
-            if (!a0)
-            {
-                foreach (var apparel in apparels)
-                {
-                    apparelDefs.Add(apparel.def);
-                }
-            }
-            if (!b0)
-            {
-                foreach (var defName in comp.boundApparelDefs)
-                {
-                    ThingDef def = DefDatabase<ThingDef>.GetNamedSilentFail(defName);
-                    if (def != null && (apparelDefs.Count == 0 || !apparelDefs.Contains(def)))
-                    {
-                        apparelDefs.Add(def);
-                    }
-                }
-            }
-            if (apparelDefs.NullOrEmpty())
-            {
-                return;
-            }
             Widgets.DrawWindowBackground(inRect.ExpandedBy(2f));
+            if (a0)
+            {
+                return;
+            }
             string r = "Remove".Translate();
             string b = "Bound".Translate();
             var viewRect = new Rect(0, 0, inRect.width - 17, 35f * areas.Count);
+            var ar = new Rect(0, 0, viewRect.width, 30f);
             var labLoc = new Rect(35, 0, viewRect.width - 125, 30);
             var iconLoc = new Rect(0, 0, 30, 30);
             var butLoc = new Rect(labLoc.x + labLoc.width, 0, 90, 30);
             Widgets.BeginScrollView(inRect, ref scrollPosition1, viewRect);
-            for (int i = 0; i < apparelDefs.Count; i++)
+            for (int i = 0; i < apparels.Count; i++)
             {
-                ThingDef def = apparelDefs[i];
-                if (def.uiIcon != null)
+                Apparel ap = apparels[i];
+                bool isSelected = comp.boundApparels.Contains(ap.def);
+                if (isSelected)
                 {
-                    GUI.DrawTexture(iconLoc, def.uiIcon);
+                    Widgets.DrawHighlightSelected(ar);
                 }
-                Widgets.Label(labLoc, def.label);
-                bool isSelected = comp.boundApparelDefs.Contains(def.defName);
+                Widgets.DrawHighlightIfMouseover(ar);
+                Widgets.ThingIcon(iconLoc, ap);
+                Widgets.Label(labLoc, ap.LabelCap);
                 string text = isSelected ? r : b;
                 if (Widgets.ButtonText(butLoc, text))
                 {
                     if (isSelected)
                     {
-                        comp.boundApparelDefs.Remove(def.defName);
+                        comp.boundApparels.Remove(ap.def);
                     }
                     else
                     {
-                        comp.boundApparelDefs.Add(def.defName);
+                        comp.boundApparels.RemoveAll(x => x == null || !ApparelUtility.CanWearTogether(ap.def, x, pawn?.RaceProps?.body ?? BodyDefOf.Human));
+                        comp.boundApparels.Add(ap.def);
                     }
                 }
                 labLoc.y += 35;
                 iconLoc.y += 35;
                 butLoc.y += 35;
+                ar.y += 35;
             }
             Widgets.EndScrollView();
         }
         public void DoWindowScrollArea(Rect inRect)
         {
+            string bName = "";
             if (areas.NullOrEmpty())
             {
                 return;
@@ -419,7 +541,8 @@ namespace AutomaticSwap
             Widgets.DrawWindowBackground(inRect.ExpandedBy(2f));
             string r = "Remove".Translate();
             string b = "Bound".Translate();
-            var viewRect = new Rect(0, 0, inRect.width - 17, 35f * areas.Count);
+            var viewRect = new Rect(0, 0, inRect.width - 17, 35f * (areas.Count + 2));
+            var ar = new Rect(0, 0, viewRect.width, 30f);
             var labLoc = new Rect(35, 0, viewRect.width - 125, 30);
             var iconLoc = new Rect(0, 0, 30, 30);
             var butLoc = new Rect(labLoc.x + labLoc.width, 0, 90, 30);
@@ -427,12 +550,21 @@ namespace AutomaticSwap
             for (int i = 0; i < areas.Count; i++)
             {
                 Area area = areas[i];
+                bool isSelected = area.ID == comp.boundAreaID;
+                if (isSelected)
+                {
+                    Widgets.DrawHighlightSelected(ar);
+                }
+                Widgets.DrawHighlightIfMouseover(ar);
                 if (area.ColorTexture != null)
                 {
                     GUI.DrawTexture(iconLoc, area.ColorTexture);
                 }
                 Widgets.Label(labLoc, area.Label);
-                bool isSelected = area.ID == comp.boundAreaID;
+                if (isSelected)
+                {
+                    bName = area.Label;
+                }
                 string text = isSelected ? r : b;
                 if (Widgets.ButtonText(butLoc, text))
                 {
@@ -443,14 +575,277 @@ namespace AutomaticSwap
                     else
                     {
                         comp.boundAreaID = area.ID;
+                        comp.whenInDoor = false;
+                        comp.whenNoVacuum = false;
                     }
-
                 }
                 labLoc.y += 35;
                 iconLoc.y += 35;
                 butLoc.y += 35;
+                ar.y += 35;
+            }
+            if (comp.whenInDoor)
+            {
+                Widgets.DrawHighlightSelected(ar);
+            }
+            Widgets.DrawHighlightIfMouseover(ar);
+            GUI.DrawTexture(iconLoc, BaseContent.GreyTex);
+            string name0 = "IndoorReigon".Translate();
+            Widgets.Label(labLoc, name0);
+            string text0 = comp.whenInDoor ? r : b;
+            if (comp.whenInDoor)
+            {
+                bName = name0;
+            }
+            if (Widgets.ButtonText(butLoc, text0))
+            {
+                comp.whenInDoor = !comp.whenInDoor;
+                if (comp.whenInDoor)
+                {
+                    comp.boundAreaID = -1;
+                    comp.whenNoVacuum = false;
+                }
+            }
+            labLoc.y += 35;
+            iconLoc.y += 35;
+            butLoc.y += 35;
+            ar.y += 35;
+            if (comp.whenNoVacuum)
+            {
+                Widgets.DrawHighlightSelected(ar);
+            }
+            Widgets.DrawHighlightIfMouseover(ar);
+            GUI.DrawTexture(iconLoc, BaseContent.BlackTex);
+            string name1 = "NoVacuumReigon".Translate();
+            Widgets.Label(labLoc, name1);
+            string text1 = comp.whenNoVacuum ? r : b;
+            if (comp.whenNoVacuum)
+            {
+                bName = name1;
+            }
+            if (Widgets.ButtonText(butLoc, text1))
+            {
+                comp.whenNoVacuum = !comp.whenNoVacuum;
+                if (comp.whenNoVacuum)
+                {
+                    comp.boundAreaID = -1;
+                    comp.whenInDoor = false;
+                }
             }
             Widgets.EndScrollView();
+            boundAreaName = bName;
+        }
+    }
+
+    public class JobDriver_AutoUseOutfitStand : JobDriver
+    {
+        private int duration;
+
+        private bool toStand = false;
+        private bool toPawn = false;
+        private HashSet<Apparel> wornApparelToTransferToStand;
+        private HashSet<Apparel> standApparelToTransferToPawn;
+        private List<ThingDef> boundApparels;
+
+        public override void ExposeData()
+        {
+            base.ExposeData();
+            Scribe_Values.Look(ref duration, "duration", 0);
+            Scribe_Values.Look(ref toStand, "toStand", false);
+            Scribe_Values.Look(ref toPawn, "toPawn", false);
+            Scribe_Collections.Look(ref wornApparelToTransferToStand, "wornApparelToTransferToStand", LookMode.Reference);
+            Scribe_Collections.Look(ref standApparelToTransferToPawn, "standApparelToTransferToPawn", LookMode.Reference);
+        }
+        private Building_OutfitStand OutfitStand => (Building_OutfitStand)job.targetA.Thing;
+        public override void Notify_Starting()
+        {
+            base.Notify_Starting();
+            standApparelToTransferToPawn = new HashSet<Apparel>();
+            wornApparelToTransferToStand = new HashSet<Apparel>();
+            duration = 0;
+            if (pawn == null || pawn.apparel == null)
+            {
+                return;
+            }
+            if (OutfitStand != null)
+            {
+                AutoSwapComp comp = OutfitStand.GetComp<AutoSwapComp>();
+                if (comp != null)
+                {
+                    if (!toStand && !toPawn)
+                    {
+                        toStand = comp.toStand;
+                        toPawn = comp.toPawn;
+                    }
+                    if (boundApparels == null && !comp.boundApparels.NullOrEmpty())
+                    {
+                        boundApparels = comp.boundApparels.ListFullCopy();
+                    }
+                    if (!boundApparels.NullOrEmpty())
+                    {
+                        List<Apparel> held;
+                        if (OutfitStand.HeldItems.Any())
+                        {
+                            held = OutfitStand.HeldItems
+                                .Where(x => x is Apparel)
+                                .Select(x => x as Apparel).ToList();
+                        }
+                        else
+                        {
+                            held = new List<Apparel>();
+                        }
+                        if (toPawn)
+                        {
+                            if (!held.NullOrEmpty())
+                            {
+                                bool notNull = !pawn.apparel.WornApparel.NullOrEmpty();
+                                foreach (Apparel item in held)
+                                {
+                                    if (!boundApparels.Contains(item.def) || (notNull && pawn.apparel.WornApparel.Any(a => a.def == item.def)))
+                                    {
+                                        continue;
+                                    }
+                                    if (item.PawnCanWear(pawn)
+                                        && ApparelUtility.HasPartsToWear(pawn, item.def)
+                                        && (!CompBiocodable.IsBiocoded(item) || CompBiocodable.IsBiocodedFor(item, pawn)))
+                                    {
+                                        bool flag = true;
+                                        List<Apparel> notAdd = new List<Apparel>();
+                                        foreach (Apparel apparel in pawn.apparel.WornApparel)
+                                        {
+                                            if (!ApparelUtility.CanWearTogether(apparel.def, item.def, pawn.RaceProps.body))
+                                            {
+                                                if (pawn.apparel.IsLocked(apparel))
+                                                {
+                                                    flag = false;
+                                                    break;
+                                                }
+                                                notAdd.Add(apparel);
+                                                wornApparelToTransferToStand.Add(apparel);
+                                            }
+                                        }
+                                        if (flag)
+                                        {
+                                            standApparelToTransferToPawn.Add(item);
+                                        }
+                                        else if (notAdd.Count != 0)
+                                        {
+                                            foreach (var apparel in notAdd)
+                                            {
+                                                wornApparelToTransferToStand.Remove(apparel);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else if (toStand)
+                        {
+                            if (!pawn.apparel.WornApparel.NullOrEmpty())
+                            {
+                                bool heldNotNull = !held.NullOrEmpty();
+                                foreach (Apparel apparel in pawn.apparel.WornApparel)
+                                {
+                                    if (pawn.apparel.IsLocked(apparel) || !boundApparels.Contains(apparel.def) || (heldNotNull && held.Any(a => a.def == apparel.def)))
+                                    {
+                                        continue;
+                                    }
+                                    bool flag = true;
+                                    List<Apparel> notAdd = new List<Apparel>();
+                                    foreach (Apparel item in held)
+                                    {
+                                        if (!ApparelUtility.CanWearTogether(item.def, apparel.def, pawn.RaceProps.body))
+                                        {
+                                            if (item.PawnCanWear(pawn)
+                                                && ApparelUtility.HasPartsToWear(pawn, item.def)
+                                                && (!CompBiocodable.IsBiocoded(item) || CompBiocodable.IsBiocodedFor(item, pawn)))
+                                            {
+                                                notAdd.Add(item);
+                                                standApparelToTransferToPawn.Add(item);
+                                            }
+                                            else
+                                            {
+                                                flag = false;
+                                                break;
+                                            }
+
+                                        }
+                                    }
+                                    if (flag)
+                                    {
+                                        wornApparelToTransferToStand.Add(apparel);
+                                    }
+                                    else if (notAdd.Count != 0)
+                                    {
+                                        foreach (var apparel1 in notAdd)
+                                        {
+                                            standApparelToTransferToPawn.Remove(apparel1);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    duration = AutoSwapSettings.duration;
+                }
+            }
+        }
+        protected override IEnumerable<Toil> MakeNewToils()
+        {
+            this.FailOnBurningImmobile(TargetIndex.A);
+            yield return Toils_Goto.GotoThing(TargetIndex.A, PathEndMode.InteractionCell).FailOnDespawnedNullOrForbidden(TargetIndex.A);
+            Toil toil1 = ToilMaker.MakeToil("MakeNewToils");
+            toil1.WithProgressBarToilDelay(TargetIndex.A);
+            toil1.defaultCompleteMode = ToilCompleteMode.Delay;
+            toil1.defaultDuration = duration;
+            yield return toil1;
+            Toil toil2 = ToilMaker.MakeToil("MakeNewToils");
+            toil2.AddFinishAction(DoTransfer);
+            toil2.defaultCompleteMode = ToilCompleteMode.Instant;
+            yield return toil2;
+        }
+
+        private void DoTransfer()
+        {
+            /*DateTime now = DateTime.Now;
+            while ((!pawn.Spawned||!OutfitStand.Spawned)&& (DateTime.Now - now).TotalSeconds > 10)
+            {
+                Thread.Sleep(10);
+            }*/
+            List<Apparel> add = new List<Apparel>();
+            foreach (Apparel item in wornApparelToTransferToStand)
+            {
+                if (pawn.apparel.Contains(item))
+                {
+                    add.Add(item);
+                    pawn.apparel.Remove(item);
+                }
+            }
+            foreach (Apparel item2 in standApparelToTransferToPawn)
+            {
+                if (OutfitStand.HeldItems.Contains(item2))
+                {
+                    OutfitStand.RemoveApparel(item2);
+                    pawn.apparel.Wear(item2);
+                    //pawn.outfits.forcedHandler.SetForced(item2, forced: true);
+                }
+            }
+            foreach (Apparel item3 in add)
+            {
+                if (!OutfitStand.HeldItems.Contains(item3))
+                {
+                    OutfitStand.AddApparel(item3);
+                }
+            }
+            standApparelToTransferToPawn.Clear();
+            wornApparelToTransferToStand.Clear();
+            toPawn = false;
+            toStand = false;
+        }
+
+        public override bool TryMakePreToilReservations(bool errorOnFailed)
+        {
+            return pawn.Reserve(job.targetA, job, 1, -1, null, errorOnFailed);
         }
     }
 
@@ -475,25 +870,16 @@ namespace AutomaticSwap
                 }).ThenBy((Pawn p) => p.LabelShort);
             }
         }
-
         protected override bool CanSetUninstallAssignedPawn(Pawn pawn)
         {
             return pawn != null && !AssignedAnything(pawn) && (bool)CanAssignTo(pawn);
         }
+
         public override void TryUnassignPawn(Pawn pawn, bool sort = true, bool uninstall = false)
         {
-            ResetAutoSwapJob();
             base.TryUnassignPawn(pawn, sort, uninstall);
         }
 
-        public void ResetAutoSwapJob()
-        {
-            AutoSwapComp comp = parent?.TryGetComp<AutoSwapComp>();
-            if (comp != null)
-            {
-                comp.startJob = false;
-            }
-        }
         public override AcceptanceReport CanAssignTo(Pawn pawn)
         {
             if (pawn != null && pawn.IsColonist)
@@ -505,7 +891,6 @@ namespace AutomaticSwap
 
         public override void TryAssignPawn(Pawn pawn)
         {
-            ResetAutoSwapJob();
             int max = MaxAssignedPawnsCount < 1 ? 1 : MaxAssignedPawnsCount;
             while (assignedPawns != null && assignedPawns.Count >= max)
             {
@@ -515,9 +900,21 @@ namespace AutomaticSwap
         }
     }
 
+    [DefOf]
+    public static class ASJobsDefOf
+    {
+        public static JobDef AutoSwapOutfitToStand;
+    }
+
     [StaticConstructorOnStartup]
     public static class HarmonyPatchesAutoSwap
     {
+        static JobDef[] skipDefs =
+        {
+            ASJobsDefOf.AutoSwapOutfitToStand,
+            JobDefOf.Wait_MaintainPosture,
+            //JobDefOf.Wait_Combat
+        };
         static HarmonyPatchesAutoSwap()
         {
             Harmony harmony = new Harmony("ab.autoswap");
@@ -533,11 +930,6 @@ namespace AutomaticSwap
                 harmony.Patch(method0, prefix: new HarmonyMethod(typeof(HarmonyPatchesAutoSwap), nameof(PrefixTryOpportunisticJob)),
                     postfix: new HarmonyMethod(typeof(HarmonyPatchesAutoSwap), nameof(PostfixTryOpportunisticJob)));
             }
-            MethodInfo method1 = AccessTools.Method(typeof(JobDriver_UseOutfitStand), nameof(JobDriver_UseOutfitStand.Notify_Starting));
-            if (method1 != null)
-            {
-                harmony.Patch(method1, postfix: new HarmonyMethod(typeof(HarmonyPatchesAutoSwap), nameof(PostfixNotify_Starting)));
-            }
         }
 
         public static void PostfixTryOpportunisticJob(Job finalizerJob, Job job, bool __state, ref Job __result)
@@ -545,6 +937,7 @@ namespace AutomaticSwap
             if (__state && finalizerJob != null && __result == null)
             {
                 __result = finalizerJob;
+                Log.Warning(job.def.defName);
             }
         }
 
@@ -552,7 +945,7 @@ namespace AutomaticSwap
         {
             __state = false;
             var list = AutoSwapSettings.eliminateJobs;
-            if (finalizerJob != null || job.def == JobDefOf.UseOutfitStand || job.def == JobDefOf.Wait_MaintainPosture
+            if (finalizerJob != null || skipDefs.Contains(job.def)
                 || (!list.NullOrEmpty() && list.Contains(job.def.defName)))
             {
                 return;
@@ -565,10 +958,9 @@ namespace AutomaticSwap
             {
                 foreach (var c in comps)
                 {
-                    c.startJob = false;
-                    if (preJob == null && c.TryGetJob(pawn, job, out preJob))
+                    if (preJob == null)
                     {
-                        c.startJob = true;
+                        c.TryGetJob(pawn, job, out preJob);
                     }
                 }
             }
@@ -576,44 +968,6 @@ namespace AutomaticSwap
             {
                 finalizerJob = preJob;
                 __state = true;
-            }
-        }
-
-        public static void PostfixNotify_Starting(JobDriver_UseOutfitStand __instance, ref int ___duration, ref HashSet<Apparel> ___wornApparelToTransferToStand)
-        {
-            var driver = __instance;
-            var toStand = ___wornApparelToTransferToStand;
-            var thing = driver.job.targetA.Thing;
-            if (thing is Building_OutfitStand stand)
-            {
-                var comp = stand.GetComp<AutoSwapComp>();
-                var assign = stand.GetComp<CompAssignableToPawn_AutoSwap>();
-                if (comp == null || assign == null || !comp.work || !comp.startJob)
-                {
-                    return;
-                }
-                ___duration = AutoSwapSettings.duration>= 0 ? AutoSwapSettings.duration : 0;
-                if (comp.toStandApparelDefs.NullOrEmpty())
-                {
-                    return;
-                }
-                comp.startJob = false;
-                Pawn pawn = driver.pawn;
-                if (!assign.AssignedAnything(pawn))
-                {
-                    return;
-                }
-                if (pawn.apparel != null && !pawn.apparel.WornApparel.NullOrEmpty())
-                {
-                    foreach (var app in pawn.apparel.WornApparel)
-                    {
-                        if (comp.toStandApparelDefs.Contains(app.def.defName))
-                        {
-                            toStand.Add(app);
-                        }
-                    }
-
-                }
             }
         }
 
@@ -636,7 +990,9 @@ namespace AutomaticSwap
 
         public static void PrefixTryTakeOrderedJob(ref Job job, JobTag? tag, bool requestQueueing, ref Job __state, Pawn_JobTracker __instance, Pawn ___pawn)
         {
-            if (job.def == JobDefOf.UseOutfitStand)
+            var list = AutoSwapSettings.eliminateJobs;
+            if (skipDefs.Contains(job.def)
+                || (!list.NullOrEmpty() && list.Contains(job.def.defName)))
             {
                 return;
             }
@@ -666,15 +1022,15 @@ namespace AutomaticSwap
             {
                 foreach (var c in comps)
                 {
-                    c.startJob = false;
-                    if (preJob == null && c.TryGetJob(pawn, postJob, out preJob))
+                    if (preJob == null)
                     {
-                        c.startJob = true;
+                        c.TryGetJob(pawn, postJob, out preJob);
                     }
                 }
             }
             return preJob;
         }
+
         internal static bool TryTakeOrderedJob(Pawn pawn, Pawn_JobTracker jobs, Job job, bool debugLog, JobTag? tag = JobTag.Misc)
         {
             if (pawn.mindState.IsIdle || pawn.CurJob == null || pawn.CurJob.def.isIdle)
